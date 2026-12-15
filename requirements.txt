@@ -1,27 +1,20 @@
-﻿# Core Orchestration & State Machine
+# Web API & Server (Vercel + Local)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+
+# Core Orchestration & State Machine
 langgraph>=0.2.0
 langchain-core>=0.3.0
-langchain-community>=0.3.0
-
-# LLM Providers
 langchain-groq>=0.2.0
-langchain-openai>=0.2.0
 
-# Vector Database & Embeddings
-chromadb>=0.5.0
-sentence-transformers>=3.0.0
+# Lightweight Document Parsing (PDF & Text)
+pypdf>=4.0.0
 
-# Web Search Tool Fallback
+# Live Web Search Fallback
 tavily-python>=0.5.0
 duckduckgo-search>=6.0.0
 
-# Data Validation & State Schemas
+# Validation & Environment
 pydantic>=2.0.0
 python-dotenv>=1.0.0
-
-# User Interface
-streamlit>=1.35.0
-
-# Evaluation & Metrics
-ragas>=0.1.10
-datasets>=2.19.0

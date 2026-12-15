@@ -2,28 +2,33 @@
 nodes.py
 --------
 Defines the functional action nodes for the Adaptive Corrective RAG (CRAG) workflow:
-1. retrieve: Fetches candidate documents from the local ChromaDB vector store.
-2. grade_documents: Evaluates retrieved chunks, discards irrelevant context, and flags web fallback.
-3. transform_query: Rewrites conversational or failed queries into optimized search keywords.
-4. web_search: Queries live external search engines (Tavily with DuckDuckGo fallback).
-5. generate: Synthesizes the final grounded answer from curated context.
+1. retrieve: Fetches top-k chunks via lightweight BM25 (0 LLM calls).
+2. grade_documents: Batch-evaluates retrieved chunks in 1 LLM call (0 calls if empty).
+3. transform_query: Rewrites queries into search-engine keywords.
+4. web_search: Queries Tavily Search API with automatic DuckDuckGo fallback.
+5. generate: Synthesizes grounded answers and persists retry_count.
+6. verify_generation: Combined hallucination + relevance check in 1 LLM call.
 """
 
 import os
+from pathlib import Path
 from typing import Any, Dict, List
+
 from dotenv import load_dotenv
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_community.tools import DuckDuckGoSearchResults
+from langchain_core.prompts import ChatPromptTemplate
 
+from src.edges import MAX_RETRIES
+from src.evaluators import (
+    get_judge_llm,
+    grade_documents_batch,
+    verify_generation_combined,
+)
+from src.retriever import bm25_retrieve
 from src.state import GraphState
-from src.vectorstore import get_retriever
-from src.evaluators import get_judge_llm, get_retrieval_grader
 
-# Load environment variables
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 # ============================================================================
@@ -31,233 +36,266 @@ load_dotenv()
 # ============================================================================
 
 def retrieve(state: GraphState) -> Dict[str, Any]:
-    """
-    Retrieves the top-k most relevant document chunks from the local ChromaDB vector store.
-
-    Args:
-        state: The current GraphState containing the user question.
-
-    Returns:
-        Dictionary update containing the retrieved documents.
-    """
-    print("--- [NODE] RETRIEVE: Querying local ChromaDB vector store ---", flush=True)
+    """Retrieves top-k candidate chunks locally using BM25 (0 LLM calls)."""
     question = state["question"]
-    retriever = get_retriever(k=3)
-    documents = retriever.invoke(question)
-    return {"documents": documents, "question": question}
+    original_question = state.get("original_question") or question
+    candidate_chunks = state.get("candidate_chunks")
+
+    documents = bm25_retrieve(query=question, chunks=candidate_chunks, k=3)
+    return {
+        "documents": documents,
+        "question": question,
+        "original_question": original_question,
+        "groq_calls": state.get("groq_calls", 0),
+    }
 
 
 # ============================================================================
-# 2. Grade Documents Node
+# 2. Grade Documents Node (Batched into 1 LLM call)
 # ============================================================================
 
 def grade_documents(state: GraphState) -> Dict[str, Any]:
-    """
-    Evaluates each retrieved document chunk against the user question using
-    the structured Retrieval Grader LLM judge. Filters out irrelevant context.
-
-    Args:
-        state: The current GraphState containing question and documents.
-
-    Returns:
-        Dictionary update with filtered documents and web_search_needed flag.
-    """
-    print("--- [NODE] GRADE DOCUMENTS: Evaluating chunk relevance ---")
-    question = state["question"]
+    """Batch-grades retrieved chunks in a single LLM call (or 0 calls if none matched)."""
+    question = state.get("original_question") or state["question"]
     documents = state.get("documents", [])
-    
-    retrieval_grader = get_retrieval_grader()
+    groq_calls = state.get("groq_calls", 0)
+    model_name = state.get("model_name")
+
+    if not documents:
+        return {
+            "documents": [],
+            "web_search_needed": True,
+            "grading_reason": "No matching local chunks found; routing to web search.",
+            "groq_calls": groq_calls,
+        }
+
     filtered_docs: List[Document] = []
-    web_search_needed = False
+    reason = ""
 
-    for doc in documents:
-        try:
-            score = retrieval_grader.invoke(
-                {"question": question, "document": doc.page_content}
-            )
-            grade = score.binary_score.lower()
-            if grade == "yes":
-                print("  -> Grade: [RELEVANT] - Retaining chunk")
-                filtered_docs.append(doc)
-            else:
-                print("  -> Grade: [IRRELEVANT] - Discarding chunk")
-        except Exception as e:
-            print(f"  -> Grading fallback due to error ({e}) - Retaining chunk")
-            filtered_docs.append(doc)
+    try:
+        batch_result = grade_documents_batch(
+            question=question,
+            documents=documents,
+            model_name=model_name,
+        )
+        groq_calls += 1
+        valid_indices = {
+            idx for idx in batch_result.relevant_indices if 1 <= idx <= len(documents)
+        }
+        filtered_docs = [
+            doc for idx, doc in enumerate(documents, 1) if idx in valid_indices
+        ]
+        reason = batch_result.reasoning or (
+            f"Kept {len(filtered_docs)} of {len(documents)} local chunks."
+        )
+    except Exception as exc:
+        filtered_docs = list(documents)
+        reason = f"Fallback kept retrieved chunks ({exc})."
 
-    # Web search is only required if all local chunks were filtered out
-    web_search_needed = (len(filtered_docs) == 0)
-    if web_search_needed:
-        print("  -> All local chunks were irrelevant. Web search flagged as mandatory.")
-    else:
-        print(f"  -> Preserved {len(filtered_docs)} relevant chunk(s). Local context sufficient; skipping web search.")
-
-    return {"documents": filtered_docs, "web_search_needed": web_search_needed}
+    web_search_needed = len(filtered_docs) == 0
+    return {
+        "documents": filtered_docs,
+        "web_search_needed": web_search_needed,
+        "grading_reason": reason,
+        "groq_calls": groq_calls,
+    }
 
 
 # ============================================================================
-# 3. Transform Query Node (Query Rewriter)
+# 3. Transform Query Node
 # ============================================================================
 
 def transform_query(state: GraphState) -> Dict[str, Any]:
-    """
-    Transforms and optimizes the user query into an effective search engine keyword query.
+    """Rewrites the user question into a concise web-search query."""
+    question = state.get("original_question") or state["question"]
+    groq_calls = state.get("groq_calls", 0)
+    model_name = state.get("model_name")
 
-    Args:
-        state: The current GraphState containing the user question.
-
-    Returns:
-        Dictionary update with the rewritten question.
-    """
-    print("--- [NODE] TRANSFORM QUERY: Rewriting query for web search ---")
-    question = state["question"]
-    llm = get_judge_llm(temperature=0)
-
+    llm = get_judge_llm(temperature=0, model_name=model_name)
     system_prompt = (
-        "You are an expert query optimizer for search engines.\n"
-        "Look at the input question and formulate an improved, keyword-rich search query\n"
-        "that will return the best possible search engine results. Do not include conversational filler.\n"
-        "Output ONLY the revised query string."
+        "You are an expert search query optimizer.\n"
+        "Convert the user's question into a concise, keyword-rich web search query.\n"
+        "Output ONLY the revised query string with no explanation or quotes."
     )
-
-    re_write_prompt = ChatPromptTemplate.from_messages(
+    prompt = ChatPromptTemplate.from_messages(
         [
             ("system", system_prompt),
-            ("human", "Initial Question:\n\n{question}\n\nFormulate an improved search query:"),
+            ("human", "Question: {question}\n\nOptimized Search Query:"),
         ]
     )
 
-    query_rewriter = re_write_prompt | llm | StrOutputParser()
     try:
-        better_query = query_rewriter.invoke({"question": question}).strip()
-        print(f"  -> Original: '{question}'")
-        print(f"  -> Optimized: '{better_query}'")
-    except Exception as e:
-        print(f"  -> Rewriter fallback due to error: {e}")
+        better_query = (prompt | llm | StrOutputParser()).invoke({"question": question}).strip()
+        better_query = better_query.strip('"\'')
+        groq_calls += 1
+    except Exception:
         better_query = question
 
-    return {"question": better_query}
+    return {"question": better_query or question, "groq_calls": groq_calls}
 
 
 # ============================================================================
-# 4. Web Search Node
+# 4. Web Search Node (Direct Tavily -> DuckDuckGo fallback)
 # ============================================================================
 
 def web_search(state: GraphState) -> Dict[str, Any]:
-    """
-    Executes an external live web search to retrieve fresh, external context.
-    Prefers Tavily Search API; gracefully falls back to DuckDuckGo if no Tavily API key is set.
+    """Executes live web search using Tavily with automatic DuckDuckGo fallback."""
+    query = state["question"]
+    documents = list(state.get("documents", []))
+    tavily_api_key = os.getenv("TAVILY_API_KEY", "").strip()
 
-    Args:
-        state: The current GraphState containing the transformed query and existing docs.
+    snippets: List[str] = []
+    provider = "DuckDuckGo"
 
-    Returns:
-        Dictionary update with combined documents and web_search_needed set to False.
-    """
-    print("--- [NODE] WEB SEARCH: Executing live internet search ---")
-    question = state["question"]
-    documents = state.get("documents", [])
-    tavily_api_key = os.getenv("TAVILY_API_KEY", "")
-
-    search_content = ""
-    
-    # Try Tavily first if key is configured
     if tavily_api_key and not tavily_api_key.startswith("tvly-your_"):
         try:
-            print("  -> Executing search via Tavily API...")
-            tavily_tool = TavilySearchResults(max_results=3)
-            search_results = tavily_tool.invoke({"query": question})
-            if isinstance(search_results, list):
-                search_content = "\n\n".join(
-                    [res.get("content", "") for res in search_results if isinstance(res, dict)]
-                )
-            else:
-                search_content = str(search_results)
-        except Exception as e:
-            print(f"  -> Tavily search failed ({e}), falling back to DuckDuckGo...")
-            search_content = ""
+            from tavily import TavilyClient
 
-    # Fallback to DuckDuckGo if Tavily wasn't used or failed
-    if not search_content:
+            client = TavilyClient(api_key=tavily_api_key)
+            resp = client.search(query=query, max_results=3)
+            for item in resp.get("results", []):
+                title = item.get("title", "")
+                url = item.get("url", "")
+                content = item.get("content", "")
+                if content:
+                    snippets.append(f"**{title}** ({url})\n{content}")
+            if snippets:
+                provider = "Tavily"
+        except Exception:
+            snippets = []
+
+    if not snippets:
         try:
-            print("  -> Executing search via DuckDuckGo fallback...")
-            ddg_tool = DuckDuckGoSearchResults(max_results=3)
-            search_content = ddg_tool.run(question)
-        except Exception as e:
-            print(f"  -> Web search fallback error: {e}")
-            search_content = f"No external web results found for query: {question}"
+            from duckduckgo_search import DDGS
 
-    web_document = Document(page_content=search_content, metadata={"source": "web_search"})
-    documents.append(web_document)
+            with DDGS() as ddgs:
+                for item in ddgs.text(query, max_results=3):
+                    title = item.get("title", "")
+                    href = item.get("href", "")
+                    body = item.get("body", "")
+                    if body:
+                        snippets.append(f"**{title}** ({href})\n{body}")
+        except Exception as exc:
+            snippets.append(f"External web search returned no results ({exc}).")
 
+    web_doc = Document(
+        page_content="\n\n".join(snippets),
+        metadata={"source": f"Web Search ({provider})"},
+    )
+    documents.append(web_doc)
     return {"documents": documents, "web_search_needed": False}
 
 
 # ============================================================================
-# 5. Generate Node (RAG Answer Synthesis)
+# 5. Generate Node
 # ============================================================================
 
 def generate(state: GraphState) -> Dict[str, Any]:
-    """
-    Synthesizes a factually grounded answer using the curated document context.
-
-    Args:
-        state: The current GraphState containing question and verified documents.
-
-    Returns:
-        Dictionary update containing the generated answer.
-    """
-    print("--- [NODE] GENERATE: Synthesizing final answer from context ---")
-    question = state["question"]
+    """Synthesizes a grounded answer and persists retry_count in GraphState."""
+    question = state.get("original_question") or state["question"]
     documents = state.get("documents", [])
-    
-    # Format all document contents into a single context string
-    context_str = "\n\n---\n\n".join([doc.page_content for doc in documents])
-    
-    llm = get_judge_llm(temperature=0)
+    retry_count = state.get("retry_count", 0) + 1
+    groq_calls = state.get("groq_calls", 0)
+    model_name = state.get("model_name")
 
-    system_prompt = (
-        "You are an expert assistant for question-answering tasks.\n"
-        "Use ONLY the following pieces of retrieved context to answer the question.\n"
-        "If you do not know the answer based on the provided context, state that you do not know.\n"
-        "Keep the answer factual, precise, and concise.\n\n"
-        "Context:\n"
-        "{context}"
+    context_str = "\n\n---\n\n".join(
+        f"[Source: {doc.metadata.get('source', 'context')}]\n{doc.page_content}"
+        for doc in documents
     )
 
-    rag_prompt = ChatPromptTemplate.from_messages(
+    llm = get_judge_llm(temperature=0, model_name=model_name)
+    system_prompt = (
+        "You are an expert, strictly factual assistant.\n"
+        "Use ONLY the retrieved context below to answer the user's question.\n"
+        "If the context does not contain the answer, clearly state that you do not have enough information.\n"
+        "Cite key details accurately and keep the answer clear and concise.\n\n"
+        "Context:\n{context}"
+    )
+    prompt = ChatPromptTemplate.from_messages(
         [
             ("system", system_prompt),
             ("human", "Question: {question}\n\nAnswer:"),
         ]
     )
 
-    rag_chain = rag_prompt | llm | StrOutputParser()
-    
     try:
-        generation = rag_chain.invoke({"context": context_str, "question": question})
-    except Exception as e:
-        generation = f"Generation failed due to error: {e}"
+        generation = (prompt | llm | StrOutputParser()).invoke(
+            {"context": context_str, "question": question}
+        )
+        groq_calls += 1
+    except Exception as exc:
+        generation = f"Generation failed due to error: {exc}"
 
-    return {"generation": generation}
-
-
-if __name__ == "__main__":
-    print("--- Testing Graph Action Nodes (Module Verification) ---")
-    sample_state: GraphState = {
-        "question": "What is the memory requirement for the Nexus-X Protocol?",
-        "generation": "",
-        "web_search_needed": False,
-        "documents": [],
-        "retry_count": 0,
+    return {
+        "generation": generation,
+        "retry_count": retry_count,
+        "groq_calls": groq_calls,
     }
 
-    # 1. Test Retrieve Node
-    retrieval_output = retrieve(sample_state)
-    print(f"[OK] Retrieve Node fetched {len(retrieval_output['documents'])} chunks.")
 
-    # 2. Test Grade Documents Node
-    graded_output = grade_documents(retrieval_output)
-    print(f"[OK] Grade Node preserved {len(graded_output['documents'])} chunks. Web search needed: {graded_output['web_search_needed']}")
+# ============================================================================
+# 6. Verify Generation Node (Combined Hallucination + Relevance Check)
+# ============================================================================
 
-    print("[SUCCESS] Graph Action Nodes initialized and verified successfully!")
+def verify_generation(state: GraphState) -> Dict[str, Any]:
+    """Checks factual grounding and question alignment in 1 LLM call."""
+    groq_calls = state.get("groq_calls", 0)
+    retry_count = state.get("retry_count", 1)
+
+    if not state.get("strict_verify", True):
+        return {
+            "verification_route": "end",
+            "verification_reason": "Skipped (Fast Mode enabled).",
+            "groq_calls": groq_calls,
+        }
+
+    if retry_count >= MAX_RETRIES:
+        return {
+            "verification_route": "end",
+            "verification_reason": f"Circuit breaker reached ({MAX_RETRIES} attempts).",
+            "groq_calls": groq_calls,
+        }
+
+    question = state.get("original_question") or state["question"]
+    documents = state.get("documents", [])
+    generation = state.get("generation", "")
+    model_name = state.get("model_name")
+    context_str = "\n\n".join(doc.page_content for doc in documents)
+
+    try:
+        verdict = verify_generation_combined(
+            question=question,
+            documents_text=context_str,
+            generation=generation,
+            model_name=model_name,
+        )
+        groq_calls += 1
+    except Exception as exc:
+        return {
+            "verification_route": "end",
+            "verification_reason": f"Verification fallback passed ({exc}).",
+            "groq_calls": groq_calls,
+        }
+
+    is_grounded = verdict.is_grounded.lower() == "yes"
+    answers_question = verdict.answers_question.lower() == "yes"
+
+    if not is_grounded:
+        return {
+            "verification_route": "generate",
+            "verification_reason": f"Ungrounded claim detected: {verdict.brief_reason}",
+            "groq_calls": groq_calls,
+        }
+
+    if not answers_question:
+        return {
+            "verification_route": "transform_query",
+            "verification_reason": f"Answer missed query intent: {verdict.brief_reason}",
+            "groq_calls": groq_calls,
+        }
+
+    return {
+        "verification_route": "end",
+        "verification_reason": verdict.brief_reason or "Grounded in context and directly answers the question.",
+        "groq_calls": groq_calls,
+    }

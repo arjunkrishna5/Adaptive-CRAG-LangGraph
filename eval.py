@@ -34,6 +34,18 @@ BENCHMARK_SCENARIOS = [
         "question": "What is the memory requirement for the Nexus-X Protocol?",
         "ground_truth": "The Nexus-X engine requires a minimum operational memory of 8GB unified VRAM.",
     },
+    {
+        "id": "TC-02",
+        "category": "In-Domain (Theory & Multi-Point Recall)",
+        "question": "What are the three critical failure modes of standard Naive RAG?",
+        "ground_truth": "Retrieval Failure (Noise & Irrelevance), Knowledge Boundary Misses, and Unchecked Generation (Hallucinations).",
+    },
+    {
+        "id": "TC-03",
+        "category": "Out-of-Domain (Autonomous Web Fallback)",
+        "question": "Who won the 2022 FIFA World Cup?",
+        "ground_truth": "Argentina won the 2022 FIFA World Cup.",
+    },
 ]
 
 

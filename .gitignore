@@ -23,5 +23,9 @@ data/chroma_db/
 .idea/
 .vscode/
 
+# Node / React Build
+node_modules/
+dist/
+
 # Evaluation & Testing Artifacts
 .ragas/

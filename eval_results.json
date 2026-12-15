@@ -2,7 +2,7 @@
   "benchmark_summary": {
     "faithfulness_score": 1.0,
     "answer_relevance_score": 1.0,
-    "total_scenarios": 1,
+    "total_scenarios": 3,
     "status": "PASSED"
   },
   "detailed_results": [
@@ -14,7 +14,29 @@
       "ground_truth": "The Nexus-X engine requires a minimum operational memory of 8GB unified VRAM.",
       "faithfulness": 1.0,
       "answer_relevance": 1.0,
-      "latency_seconds": 10.32,
+      "latency_seconds": 2.72,
+      "source_chunks_used": 1
+    },
+    {
+      "test_id": "TC-02",
+      "category": "In-Domain (Theory & Multi-Point Recall)",
+      "question": "What are the three critical failure modes of standard Naive RAG?",
+      "generation": "Based on the provided context, the three critical failure modes of naive RAG are:\n\n1.  **Retrieval Failure (Noise & Irrelevance):** Vector similarity does not guarantee semantic relevance, potentially returning text chunks with matching keywords that do not address the core intent.\n2.  **Knowledge Boundary Misses:** If the database lacks information on the query, the system retrieves the \"closest\" available chunks, which can lead the LLM to hallucinate or generate misleading answers.\n3.  **Unchecked Generation (Hallucinations):** The generation model may invent facts not supported by the retrieved documents, resulting in confident but factually incorrect responses.",
+      "ground_truth": "Retrieval Failure (Noise & Irrelevance), Knowledge Boundary Misses, and Unchecked Generation (Hallucinations).",
+      "faithfulness": 1.0,
+      "answer_relevance": 1.0,
+      "latency_seconds": 3.25,
+      "source_chunks_used": 1
+    },
+    {
+      "test_id": "TC-03",
+      "category": "Out-of-Domain (Autonomous Web Fallback)",
+      "question": "Who won the 2022 FIFA World Cup?",
+      "generation": "Argentina won the 2022 FIFA World Cup. They defeated France in the final, which ended 3-3 after extra time, with Argentina winning 4-2 in the penalty shootout. The match was held at Lusail Stadium in Qatar.",
+      "ground_truth": "Argentina won the 2022 FIFA World Cup.",
+      "faithfulness": 1.0,
+      "answer_relevance": 1.0,
+      "latency_seconds": 29.8,
       "source_chunks_used": 1
     }
   ]

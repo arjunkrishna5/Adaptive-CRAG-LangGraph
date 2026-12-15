@@ -6,39 +6,35 @@ Integrates all action nodes, fixed transitions, and self-reflective conditional 
 into an executable LangGraph application.
 """
 
+from typing import Any, Dict, List, Optional
 from langgraph.graph import END, StateGraph
-from src.state import GraphState
-from src.nodes import (
-    retrieve,
-    grade_documents,
-    transform_query,
-    web_search,
-    generate,
-)
+
 from src.edges import decide_to_generate, grade_generation
+from src.nodes import (
+    generate,
+    grade_documents,
+    retrieve,
+    transform_query,
+    verify_generation,
+    web_search,
+)
+from src.state import GraphState
 
 
 def create_crag_graph():
-    """
-    Constructs and compiles the Adaptive CRAG StateGraph.
-
-    Returns:
-        CompiledStateGraph runnable instance.
-    """
+    """Constructs and compiles the Adaptive CRAG StateGraph."""
     workflow = StateGraph(GraphState)
 
-    # 1. Register Action Nodes
     workflow.add_node("retrieve", retrieve)
     workflow.add_node("grade_documents", grade_documents)
     workflow.add_node("transform_query", transform_query)
     workflow.add_node("web_search", web_search)
     workflow.add_node("generate", generate)
+    workflow.add_node("verify_generation", verify_generation)
 
-    # 2. Define Entry Point & Fixed Transitions
     workflow.set_entry_point("retrieve")
     workflow.add_edge("retrieve", "grade_documents")
 
-    # 3. Define Conditional Routing Edge (Local vs. Web Fallback)
     workflow.add_conditional_edges(
         "grade_documents",
         decide_to_generate,
@@ -48,13 +44,12 @@ def create_crag_graph():
         },
     )
 
-    # 4. Define Web Search Sequence Transitions
     workflow.add_edge("transform_query", "web_search")
     workflow.add_edge("web_search", "generate")
+    workflow.add_edge("generate", "verify_generation")
 
-    # 5. Define Self-Correction Inspection Edge (Hallucination & Relevance)
     workflow.add_conditional_edges(
-        "generate",
+        "verify_generation",
         grade_generation,
         {
             "generate": "generate",
@@ -63,49 +58,37 @@ def create_crag_graph():
         },
     )
 
-    # Compile into executable state machine
-    app = workflow.compile()
-    return app
+    return workflow.compile()
 
 
-# Singleton compiled app instance
 crag_app = create_crag_graph()
 
 
-def run_crag(question: str) -> dict:
-    """
-    Executes a question end-to-end through the Adaptive CRAG graph.
-
-    Args:
-        question: User query string.
-
-    Returns:
-        Final GraphState dictionary containing the synthesized answer and metadata.
-    """
+def run_crag(
+    question: str,
+    candidate_chunks: Optional[List[Dict[str, Any]]] = None,
+    model_name: Optional[str] = None,
+    strict_verify: bool = True,
+) -> dict:
+    """Executes a question end-to-end through the compiled Adaptive CRAG graph."""
     initial_state: GraphState = {
         "question": question,
+        "original_question": question,
         "generation": "",
         "web_search_needed": False,
         "documents": [],
+        "candidate_chunks": candidate_chunks or [],
         "retry_count": 0,
+        "groq_calls": 0,
+        "model_name": model_name or "",
+        "strict_verify": strict_verify,
+        "verification_route": "end",
+        "verification_reason": "",
+        "grading_reason": "",
     }
-    final_state = crag_app.invoke(initial_state)
-    return final_state
+    return crag_app.invoke(initial_state)
 
 
 if __name__ == "__main__":
-    print("--- [GRAPH TEST] Compiling & Verifying Adaptive CRAG LangGraph ---")
-    
-    # 1. Verify graph compilation
-    print(f"[OK] StateGraph successfully compiled: {type(crag_app)}")
-    
-    # 2. Print Mermaid Graph Definition for visualization
-    try:
-        mermaid_graph = crag_app.get_graph().draw_mermaid()
-        print("\n--- Compiled Mermaid Graph Flow ---")
-        print(mermaid_graph)
-        print("-" * 35)
-    except Exception as e:
-        print(f"[NOTE] Mermaid drawing skipped: {e}")
-    
-    print("\n[SUCCESS] Phase 4 complete! The LangGraph state machine is fully compiled and ready.")
+    print(f"[OK] Compiled graph: {type(crag_app)}")
+    print(crag_app.get_graph().draw_mermaid())

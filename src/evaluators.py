@@ -1,74 +1,118 @@
 """
 evaluators.py
 -------------
-Implements structured LLM judges for the Adaptive Corrective RAG (CRAG) system:
-1. Document Relevance Grader: Evaluates if retrieved chunks are relevant to the question.
-2. Hallucination Grader: Evaluates if the generated answer is grounded in the retrieved facts.
-3. Answer Relevance Grader: Evaluates if the generated answer resolves the user's question.
+Implements structured LLM judges for the Adaptive Corrective RAG (CRAG) workflow:
+1. Batch Document Relevance Grader: Scores all retrieved chunks in a single LLM call.
+2. Combined Post-Generation Verifier: Checks both factual grounding (anti-hallucination)
+   and direct answer relevance in a single LLM call.
 
-Uses Pydantic schemas to enforce strictly typed, deterministic binary ('yes' | 'no') outputs.
+Also preserves single-item Pydantic schemas and adds a robust JSON-parsing fallback
+so structured evaluation works across all Groq models.
 """
 
+import json
 import os
-from typing import Literal
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Type, TypeVar
+
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
-from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
 
-# Load environment variables
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+SUPPORTED_GROQ_MODELS = [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+]
+
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 
 # ============================================================================
 # 1. Pydantic Schemas for Structured Output
 # ============================================================================
 
+class BatchGradeDocuments(BaseModel):
+    """Structured relevance judgment across multiple candidate chunks."""
+
+    relevant_indices: List[int] = Field(
+        default_factory=list,
+        description="1-based indices of chunks that are relevant to answering the question.",
+    )
+    reasoning: str = Field(
+        default="",
+        description="One concise sentence summarizing why chunks were kept or rejected.",
+    )
+
+
+class GradeGenerationCombined(BaseModel):
+    """Combined hallucination and answer-relevance check in one call."""
+
+    is_grounded: Literal["yes", "no"] = Field(
+        description="'yes' if every claim in the answer is supported by the context, else 'no'."
+    )
+    answers_question: Literal["yes", "no"] = Field(
+        description="'yes' if the answer directly addresses the user's question, else 'no'."
+    )
+    brief_reason: str = Field(
+        default="",
+        description="One concise sentence explaining the verification outcome.",
+    )
+
+
 class GradeDocuments(BaseModel):
-    """Binary score for relevance check on retrieved documents."""
+    """Binary relevance score for a single retrieved document."""
+
     binary_score: Literal["yes", "no"] = Field(
-        description="Documents are relevant to the question, 'yes' or 'no'"
+        description="Document is relevant to the question, 'yes' or 'no'."
     )
 
 
 class GradeHallucinations(BaseModel):
-    """Binary score for hallucination check in generation against context."""
+    """Binary score for factual grounding check."""
+
     binary_score: Literal["yes", "no"] = Field(
-        description="Answer is grounded in the facts, 'yes' or 'no'"
+        description="Answer is grounded in the facts, 'yes' or 'no'."
     )
 
 
 class GradeAnswer(BaseModel):
-    """Binary score for evaluating whether the answer addresses the question."""
+    """Binary score for answer relevance check."""
+
     binary_score: Literal["yes", "no"] = Field(
-        description="Answer addresses the user's question, 'yes' or 'no'"
+        description="Answer addresses the user's question, 'yes' or 'no'."
     )
 
 
 # ============================================================================
-# 2. LLM Initialization Helper
+# 2. LLM Initialization & Universal Structured Invocation
 # ============================================================================
 
-def get_judge_llm(temperature: float = 0):
+def get_judge_llm(temperature: float = 0, model_name: Optional[str] = None):
     """
-    Initializes and returns the judge LLM.
-    Prefers Groq (Qwen 3.8 27B) for high-speed inference; falls back to OpenAI (GPT-4o-mini).
+    Initializes and returns the configured Groq LLM (with optional OpenAI fallback).
     """
-    groq_api_key = os.getenv("GROQ_API_KEY", "")
-    openai_api_key = os.getenv("OPENAI_API_KEY", "")
+    groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
+    openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    chosen_model = (model_name or DEFAULT_GROQ_MODEL).strip()
 
-    # Check for valid Groq key (not empty or placeholder)
     if groq_api_key and not groq_api_key.startswith("gsk_your_"):
         return ChatGroq(
-            model_name="qwen/qwen3.8-27b",
+            model_name=chosen_model,
             temperature=temperature,
             api_key=groq_api_key,
             request_timeout=25,
         )
 
-    # Check for valid OpenAI key
     if openai_api_key and not openai_api_key.startswith("sk-your_"):
+        from langchain_openai import ChatOpenAI
+
         return ChatOpenAI(
             model_name="gpt-4o-mini",
             temperature=temperature,
@@ -76,114 +120,157 @@ def get_judge_llm(temperature: float = 0):
             request_timeout=25,
         )
 
-    # Default fallback: Groq instance
     return ChatGroq(
-        model_name="qwen/qwen3.8-27b",
+        model_name=chosen_model,
         temperature=temperature,
         request_timeout=25,
     )
 
 
-# ============================================================================
-# 3. Judge Chains Implementation
-# ============================================================================
+def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    """Extracts the first JSON object from model output text."""
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw_text, re.DOTALL)
+    candidate = fenced.group(1) if fenced else raw_text
+    brace_match = re.search(r"\{.*\}", candidate, re.DOTALL)
+    if not brace_match:
+        raise ValueError(f"No JSON object found in response: {raw_text[:200]}")
+    return json.loads(brace_match.group(0))
 
-def get_retrieval_grader(llm=None):
+
+def invoke_structured(
+    prompt: ChatPromptTemplate,
+    schema_cls: Type[SchemaT],
+    inputs: Dict[str, Any],
+    model_name: Optional[str] = None,
+) -> SchemaT:
     """
-    Creates and returns the Document Relevance Grader chain.
+    Invokes a structured output chain with automatic JSON-mode text fallback
+    for models that reject forced tool-calling.
     """
-    if llm is None:
-        llm = get_judge_llm(temperature=0)
+    llm = get_judge_llm(temperature=0, model_name=model_name)
+    try:
+        chain = prompt | llm.with_structured_output(schema_cls)
+        return chain.invoke(inputs)
+    except Exception:
+        json_hint = (
+            "\n\nRespond ONLY with a valid JSON object matching this schema fields: "
+            f"{list(schema_cls.model_fields.keys())}."
+        )
+        fallback_prompt = ChatPromptTemplate.from_messages(
+            prompt.messages + [("system", json_hint)]
+        )
+        raw_text = (fallback_prompt | llm | StrOutputParser()).invoke(inputs)
+        parsed = _extract_json_object(raw_text)
+        return schema_cls.model_validate(parsed)
 
-    structured_llm_grader = llm.with_structured_output(GradeDocuments)
 
-    system_prompt = (
-        "You are an expert evaluator assessing the relevance of a retrieved document to a user question.\n"
-        "If the document contains keyword(s) or semantic meaning related to the user question, grade it as relevant.\n"
-        "Give a binary score 'yes' or 'no' score to indicate whether the document is relevant to the question."
+# ============================================================================
+# 3. Judge Helpers
+# ============================================================================
+
+def grade_documents_batch(
+    question: str,
+    documents: List[Any],
+    model_name: Optional[str] = None,
+) -> BatchGradeDocuments:
+    """Grades all retrieved candidate chunks in a single LLM call."""
+    formatted_chunks = "\n\n".join(
+        f"[{idx}] (Source: {doc.metadata.get('source', 'doc')})\n{doc.page_content}"
+        for idx, doc in enumerate(documents, 1)
     )
 
-    grade_prompt = ChatPromptTemplate.from_messages(
+    system_prompt = (
+        "You are an expert retrieval evaluator.\n"
+        "Given a user question and numbered document chunks, return the 1-based indices "
+        "of ONLY the chunks that contain factual information directly useful for answering the question.\n"
+        "If none of the chunks meaningfully help answer the question, return relevant_indices as an empty list []."
+    )
+    prompt = ChatPromptTemplate.from_messages(
         [
             ("system", system_prompt),
+            ("human", "Question: {question}\n\nCandidate Chunks:\n{chunks}"),
+        ]
+    )
+    return invoke_structured(
+        prompt=prompt,
+        schema_cls=BatchGradeDocuments,
+        inputs={"question": question, "chunks": formatted_chunks},
+        model_name=model_name,
+    )
+
+
+def verify_generation_combined(
+    question: str,
+    documents_text: str,
+    generation: str,
+    model_name: Optional[str] = None,
+) -> GradeGenerationCombined:
+    """Verifies both factual grounding and question relevance in one LLM call."""
+    system_prompt = (
+        "You are an expert RAG verification judge.\n"
+        "Evaluate two criteria for the assistant's answer:\n"
+        "1. is_grounded: 'yes' ONLY if all factual claims are supported by the retrieved facts; otherwise 'no'.\n"
+        "2. answers_question: 'yes' ONLY if the answer directly resolves the user's question; otherwise 'no'."
+    )
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            ("system", system_prompt),
+            (
+                "human",
+                "User Question: {question}\n\nRetrieved Facts:\n{documents}\n\nGenerated Answer:\n{generation}",
+            ),
+        ]
+    )
+    return invoke_structured(
+        prompt=prompt,
+        schema_cls=GradeGenerationCombined,
+        inputs={
+            "question": question,
+            "documents": documents_text,
+            "generation": generation,
+        },
+        model_name=model_name,
+    )
+
+
+# Legacy chain builders kept for eval.py compatibility
+def get_retrieval_grader(llm=None):
+    llm = llm or get_judge_llm(temperature=0)
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "Assess whether the retrieved document is relevant to the user question. Return 'yes' or 'no'.",
+            ),
             ("human", "Retrieved document:\n\n{document}\n\nUser question: {question}"),
         ]
     )
-
-    retrieval_grader = grade_prompt | structured_llm_grader
-    return retrieval_grader
+    return prompt | llm.with_structured_output(GradeDocuments)
 
 
 def get_hallucination_grader(llm=None):
-    """
-    Creates and returns the Hallucination Grader chain (Grounding check).
-    """
-    if llm is None:
-        llm = get_judge_llm(temperature=0)
-
-    structured_llm_grader = llm.with_structured_output(GradeHallucinations)
-
-    system_prompt = (
-        "You are an expert fact-checking evaluator assessing whether an LLM generation is grounded in / supported by a set of retrieved facts.\n"
-        "Give a binary score 'yes' or 'no'. 'yes' means that the answer is fully grounded in and supported by the document context.\n"
-        "'no' means the answer makes ungrounded claims or introduces facts not present in the documents."
-    )
-
-    hallucination_prompt = ChatPromptTemplate.from_messages(
+    llm = llm or get_judge_llm(temperature=0)
+    prompt = ChatPromptTemplate.from_messages(
         [
-            ("system", system_prompt),
+            (
+                "system",
+                "Assess whether the LLM generation is grounded in the retrieved facts. Return 'yes' or 'no'.",
+            ),
             ("human", "Set of facts:\n\n{documents}\n\nLLM generation:\n\n{generation}"),
         ]
     )
-
-    hallucination_grader = hallucination_prompt | structured_llm_grader
-    return hallucination_grader
+    return prompt | llm.with_structured_output(GradeHallucinations)
 
 
 def get_answer_grader(llm=None):
-    """
-    Creates and returns the Answer Relevance Grader chain.
-    """
-    if llm is None:
-        llm = get_judge_llm(temperature=0)
-
-    structured_llm_grader = llm.with_structured_output(GradeAnswer)
-
-    system_prompt = (
-        "You are an expert evaluator assessing whether an answer addresses and resolves the user's specific question.\n"
-        "Give a binary score 'yes' or 'no'. 'yes' means the answer directly resolves the question.\n"
-        "'no' means the answer is off-topic, evasive, or fails to address the question."
-    )
-
-    answer_prompt = ChatPromptTemplate.from_messages(
+    llm = llm or get_judge_llm(temperature=0)
+    prompt = ChatPromptTemplate.from_messages(
         [
-            ("system", system_prompt),
+            (
+                "system",
+                "Assess whether the LLM answer directly resolves the user's question. Return 'yes' or 'no'.",
+            ),
             ("human", "User question:\n\n{question}\n\nLLM generation:\n\n{generation}"),
         ]
     )
-
-    answer_grader = answer_prompt | structured_llm_grader
-    return answer_grader
-
-
-if __name__ == "__main__":
-    print("--- Testing Structured Evaluators & Pydantic Schemas ---")
-
-    # 1. Test Pydantic validation mechanics directly
-    test_doc_grade = GradeDocuments(binary_score="yes")
-    print(f"[OK] GradeDocuments Schema valid: {test_doc_grade.model_dump()}")
-
-    test_hallucination_grade = GradeHallucinations(binary_score="no")
-    print(f"[OK] GradeHallucinations Schema valid: {test_hallucination_grade.model_dump()}")
-
-    test_answer_grade = GradeAnswer(binary_score="yes")
-    print(f"[OK] GradeAnswer Schema valid: {test_answer_grade.model_dump()}")
-
-    # 2. Test prompt template construction
-    try:
-        r_grader = get_retrieval_grader()
-        h_grader = get_hallucination_grader()
-        a_grader = get_answer_grader()
-        print("[SUCCESS] All 3 LLM Judge Chains built successfully!")
-    except Exception as e:
-        print(f"[NOTE] LLM Judge initialized with configuration: {e}")
+    return prompt | llm.with_structured_output(GradeAnswer)
