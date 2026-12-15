@@ -56,11 +56,27 @@ flowchart TD
 
 ## 4. Tech Stack
 
-- **Frontend (`web/`):** **React + Vite** chat interface featuring document upload, light/dark mode toggle, cited sources drawer, and a collapsible LangGraph execution trace.
-- **Backend API (`api/index.py`):** Stateless **FastAPI** server exposing `/api/health`, `/api/upload`, and `/api/ask`, running locally via Uvicorn or on Vercel Python Serverless Functions.
-- **Orchestration & LLM (`src/`):** **LangGraph** state machine powered by **Groq** (`qwen/qwen3.8-27b` default), taking roughly **2–4 Groq calls per query**.
-- **Retrieval & Web Search:** **pypdf + Okapi BM25** (`src/retriever.py`) for uploaded files, and **Tavily / DuckDuckGo** (`src/nodes.py`) for live internet fallback.
-- **Deployment (`vercel.json`):** Single-project **Vercel** setup serving the React `dist/` bundle at `/` and FastAPI serverless functions at `/api/*`.
+### Frontend
+- **React 19 + Vite (`web/`, `package.json`):** Single-page chat interface with file upload, light/dark mode toggle, source drawers, and a collapsible LangGraph trace.
+- **Lucide React (`lucide-react`):** Minimal icon set used for upload actions, theme switching, and local-vs-web badges.
+
+### Backend & API
+- **FastAPI + Uvicorn (`api/index.py`):** Stateless REST API serving `/api/health`, `/api/upload`, and `/api/ask` locally and as a Vercel serverless function.
+- **Pydantic & Python-Multipart (`pydantic`, `python-multipart`):** Validates API requests, parses uploaded file forms, and enforces structured JSON schemas on LLM judges.
+
+### Document Parsing, Chunking & Retrieval
+- **PDF & Text Extraction (`pypdf`, `src/retriever.py`):** Extracts text page-by-page from uploaded PDFs (preserving page citations) as well as `.txt`, `.md`, `.csv`, `.json`, and `.py` files.
+- **Overlapping Text Chunker (`src/retriever.py`):** Splits extracted text into ~750-character chunks with 120-character overlap on paragraph boundaries so ideas aren't cut in half.
+- **Stateless Chunk Store & Okapi BM25 Retriever (`src/retriever.py`):** Holds chunks in session state (no heavy PyTorch/ChromaDB needed) and ranks top-3 chunks using Okapi BM25 + a `1.25×` exact-phrase boost with zero LLM calls.
+
+### Orchestration, LLM & Web Search
+- **LangGraph (`langgraph`, `src/graph.py`):** Stateful cyclic workflow managing conditional routing (`Local` vs. `Web Fallback`) and self-correction loops (`MAX_RETRIES = 2`).
+- **LangChain Core + Groq (`langchain-core`, `langchain-groq`, `src/evaluators.py`):** Runs prompt chains and fast Groq inference (`qwen/qwen3.8-27b` default) in roughly 2–4 LLM calls per query.
+- **Tavily & DuckDuckGo (`tavily-python`, `duckduckgo-search`, `src/nodes.py`):** Executes live web search via Tavily API when local context fails, automatically falling back to DuckDuckGo if no Tavily key is set.
+
+### Evaluation & Configuration
+- **Benchmark Harness (`eval.py`, `eval_results.json`):** Evaluates 3 end-to-end scenarios (in-domain and web fallback) for faithfulness and answer relevance.
+- **Environment & Routing (`python-dotenv`, `vercel.json`):** Loads API keys from `.env` / environment variables and routes `/` to the React `dist/` bundle and `/api/*` to FastAPI.
 
 ---
 
@@ -133,14 +149,3 @@ Open `http://localhost:5173`.
 python eval.py
 ```
 Runs 3 scenarios (2 in-domain + 1 live web fallback) and updates `eval_results.json`.
-
----
-
-## 7. Deploy to Vercel
-
-1. Push the project to GitHub.
-2. Open [vercel.com/new](https://vercel.com/new), import the repository, and keep **Root Directory** as `./`.
-3. Add **Environment Variables** in Vercel Project Settings:
-   - `GROQ_API_KEY` *(required)*
-   - `TAVILY_API_KEY` *(optional)*
-4. Click **Deploy**.
